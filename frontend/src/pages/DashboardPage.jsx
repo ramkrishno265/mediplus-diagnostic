@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { io } from 'socket.io-client';
 import {
   Activity,
@@ -17,8 +17,23 @@ import {
 } from 'lucide-react';
 import api from '../api';
 
-const socket = io(import.meta.env.VITE_SOCKET_URL || 'http://localhost:5000', {
+function resolveSocketUrl() {
+  const raw = (
+    import.meta.env.VITE_SOCKET_URL ||
+    import.meta.env.VITE_API_URL ||
+    'http://localhost:5000'
+  ).trim();
+
+  if (!/^https?:\/\//i.test(raw)) {
+    return 'http://localhost:5000';
+  }
+
+  return raw.replace(/\/api\/?$/i, '').replace(/\/+$/, '');
+}
+
+const socket = io(resolveSocketUrl(), {
   autoConnect: false,
+  transports: ['websocket', 'polling'],
 });
 
 const STATUS_BADGE = {
@@ -34,6 +49,7 @@ const STATUS_BADGE = {
 };
 
 export default function DashboardPage({ user, onLogout }) {
+  const [currentUser, setCurrentUser] = useState(user);
   const [message, setMessage] = useState('');
   const [messageType, setMessageType] = useState('info');
   const [branches, setBranches] = useState([]);
@@ -48,28 +64,38 @@ export default function DashboardPage({ user, onLogout }) {
   const [auditLogs, setAuditLogs] = useState([]);
   const [testName, setTestName] = useState('CBC Blood Test');
   const [testPrice, setTestPrice] = useState(800);
+  const [bookingLoading, setBookingLoading] = useState(false);
+
+  const selectionRef = useRef({ doctorId: '', branchId: '' });
+  selectionRef.current = { doctorId: selectedDoctor, branchId: selectedBranch };
 
   const notify = (text, type = 'info') => {
     setMessage(text);
     setMessageType(type);
   };
 
-  const loadBaseData = async () => {
+  const loadBaseData = async (activeUser = currentUser) => {
     const [bRes, dRes, oRes, nRes] = await Promise.all([
       api.get('/branches'),
       api.get('/doctors'),
       api.get('/diagnostics'),
       api.get('/notifications'),
     ]);
-    setBranches(bRes.data);
-    setDoctors(dRes.data);
-    setOrders(oRes.data);
-    setNotifications(nRes.data);
-    setSelectedBranch(user?.branch?.id || bRes.data[0]?.id || '');
-    setSelectedDoctor(user?.doctorId || dRes.data[0]?.id || '');
-    if (user?.role === 'ADMIN') {
+
+    const branchList = Array.isArray(bRes.data) ? bRes.data : [];
+    const doctorList = Array.isArray(dRes.data) ? dRes.data : [];
+
+    setBranches(branchList);
+    setDoctors(doctorList);
+    setOrders(Array.isArray(oRes.data) ? oRes.data : []);
+    setNotifications(Array.isArray(nRes.data) ? nRes.data : []);
+
+    setSelectedBranch((prev) => prev || activeUser?.branch?.id || branchList[0]?.id || '');
+    setSelectedDoctor((prev) => prev || activeUser?.doctorId || doctorList[0]?.id || '');
+
+    if (activeUser?.role === 'ADMIN') {
       const aRes = await api.get('/audit-logs');
-      setAuditLogs(aRes.data);
+      setAuditLogs(Array.isArray(aRes.data) ? aRes.data : []);
     }
   };
 
@@ -78,47 +104,90 @@ export default function DashboardPage({ user, onLogout }) {
     if (doctorId) params.doctorId = doctorId;
     if (branchId) params.branchId = branchId;
     const res = await api.get('/appointments/queue', { params });
-    setQueue(res.data);
+    setQueue(Array.isArray(res.data) ? res.data : []);
   };
 
   useEffect(() => {
-    loadBaseData().catch((e) => {
-      if (e.response?.status !== 401) notify(e.response?.data?.message || e.message, 'error');
-    });
+    let active = true;
+    api
+      .get('/auth/me')
+      .then((res) => {
+        if (!active) return;
+        const verifiedUser = res.data?.user || user;
+        setCurrentUser(verifiedUser);
+        localStorage.setItem('user', JSON.stringify(verifiedUser));
+        return loadBaseData(verifiedUser);
+      })
+      .catch((e) => {
+        if (!active) return;
+        if (e.response?.status !== 401) {
+          notify(e.response?.data?.message || e.message || 'Failed to load dashboard', 'error');
+        }
+      });
+
+    return () => {
+      active = false;
+    };
   }, []);
 
   useEffect(() => {
     loadQueue(selectedDoctor, selectedBranch).catch(() => {});
+
     if (selectedDoctor && selectedBranch) {
       if (!socket.connected) socket.connect();
       socket.emit('join-queue', { doctorId: selectedDoctor, branchId: selectedBranch });
     }
-    const onQueueUpdate = () => loadQueue(selectedDoctor, selectedBranch).catch(() => {});
+
+    const onQueueUpdate = (payload) => {
+      const { doctorId, branchId } = selectionRef.current;
+      if (
+        payload?.doctorId &&
+        payload?.branchId &&
+        doctorId &&
+        branchId &&
+        (payload.doctorId !== doctorId || payload.branchId !== branchId)
+      ) {
+        return;
+      }
+      loadQueue(doctorId, branchId).catch(() => {});
+    };
+
     socket.on('queue-updated', onQueueUpdate);
-    return () => socket.off('queue-updated', onQueueUpdate);
+    return () => {
+      socket.off('queue-updated', onQueueUpdate);
+    };
   }, [selectedDoctor, selectedBranch]);
 
   const bookAppointment = async (e) => {
     e.preventDefault();
+    if (!selectedDoctor || !selectedBranch) {
+      return notify('Please select both a branch and a doctor.', 'error');
+    }
+
+    setBookingLoading(true);
     try {
       const payload = {
         doctorId: selectedDoctor,
         branchId: selectedBranch,
         slotTime: new Date(slotTime).toISOString(),
       };
-      if (user.role !== 'PATIENT' && patientId) payload.patientId = patientId;
+      if (currentUser.role !== 'PATIENT' && patientId.trim()) {
+        payload.patientId = patientId.trim();
+      }
       const res = await api.post('/appointments', payload);
       notify(`Appointment booked! Serial #${res.data.serialNumber}`, 'success');
-      loadQueue(selectedDoctor, selectedBranch);
+      await loadQueue(selectedDoctor, selectedBranch);
     } catch (err) {
       notify(err.response?.data?.message || 'Booking failed', 'error');
+    } finally {
+      setBookingLoading(false);
     }
   };
 
   const updateQueueStatus = async (id, status) => {
     try {
       await api.patch(`/appointments/${id}/status`, { status });
-      loadQueue(selectedDoctor, selectedBranch);
+      await loadQueue(selectedDoctor, selectedBranch);
       notify(`Queue status updated to ${status}`, 'info');
     } catch (err) {
       notify(err.response?.data?.message || 'Failed to update status', 'error');
@@ -129,8 +198,12 @@ export default function DashboardPage({ user, onLogout }) {
     e.preventDefault();
     try {
       const targetPatientId =
-        user.role === 'PATIENT' ? user.patientId : patientId || queue[0]?.patientId;
-      if (!targetPatientId) return notify('Provide a Patient ID or book an appointment first.', 'error');
+        currentUser.role === 'PATIENT'
+          ? currentUser.patientId
+          : patientId.trim() || queue[0]?.patientId;
+      if (!targetPatientId) {
+        return notify('Provide a Patient ID or book an appointment first.', 'error');
+      }
       await api.post('/diagnostics', {
         patientId: targetPatientId,
         branchId: selectedBranch,
@@ -138,7 +211,7 @@ export default function DashboardPage({ user, onLogout }) {
         price: Number(testPrice),
       });
       const res = await api.get('/diagnostics');
-      setOrders(res.data);
+      setOrders(Array.isArray(res.data) ? res.data : []);
       notify('Diagnostic order created', 'success');
     } catch (err) {
       notify(err.response?.data?.message || 'Order failed', 'error');
@@ -152,8 +225,8 @@ export default function DashboardPage({ user, onLogout }) {
         resultText: status === 'PENDING_APPROVAL' ? 'CBC Normal - Demo Report' : undefined,
       });
       const [oRes, nRes] = await Promise.all([api.get('/diagnostics'), api.get('/notifications')]);
-      setOrders(oRes.data);
-      setNotifications(nRes.data);
+      setOrders(Array.isArray(oRes.data) ? oRes.data : []);
+      setNotifications(Array.isArray(nRes.data) ? nRes.data : []);
       notify(`Report marked as ${status}`, 'success');
     } catch (err) {
       notify(err.response?.data?.message || 'Report update failed', 'error');
@@ -177,11 +250,11 @@ export default function DashboardPage({ user, onLogout }) {
                 MediPlus Multi-Branch Portal
               </h1>
               <p className="text-xs text-slate-500">
-                {user.name} ·{' '}
+                {currentUser.name} ·{' '}
                 <span className="px-1.5 py-0.5 rounded bg-teal-50 text-teal-700 font-semibold">
-                  {user.role}
+                  {currentUser.role}
                 </span>
-                {user.patientCode ? ` · ${user.patientCode}` : ''}
+                {currentUser.patientCode ? ` · ${currentUser.patientCode}` : ''}
               </p>
             </div>
           </div>
@@ -270,7 +343,9 @@ export default function DashboardPage({ user, onLogout }) {
                   onChange={(e) => setSelectedBranch(e.target.value)}
                 >
                   {branches.map((b) => (
-                    <option key={b.id} value={b.id}>{b.name}</option>
+                    <option key={b.id} value={b.id}>
+                      {b.name}
+                    </option>
                   ))}
                 </select>
               </div>
@@ -282,7 +357,9 @@ export default function DashboardPage({ user, onLogout }) {
                   onChange={(e) => setSelectedDoctor(e.target.value)}
                 >
                   {doctors.map((d) => (
-                    <option key={d.id} value={d.id}>{d.user?.name}</option>
+                    <option key={d.id} value={d.id}>
+                      {d.user?.name}
+                    </option>
                   ))}
                 </select>
               </div>
@@ -295,7 +372,7 @@ export default function DashboardPage({ user, onLogout }) {
                 value={slotTime}
                 onChange={(e) => setSlotTime(e.target.value)}
               />
-              {user.role !== 'PATIENT' && (
+              {currentUser.role !== 'PATIENT' && (
                 <input
                   className="w-44 rounded-xl border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-teal-500"
                   placeholder="Patient ID (optional)"
@@ -303,14 +380,20 @@ export default function DashboardPage({ user, onLogout }) {
                   onChange={(e) => setPatientId(e.target.value)}
                 />
               )}
-              <button className="rounded-xl bg-teal-600 hover:bg-teal-700 text-white px-4 py-2 text-sm font-medium transition">
-                Book Slot
+              <button
+                disabled={bookingLoading || !selectedDoctor || !selectedBranch}
+                className="rounded-xl bg-teal-600 hover:bg-teal-700 disabled:opacity-60 text-white px-4 py-2 text-sm font-medium transition"
+              >
+                {bookingLoading ? 'Booking...' : 'Book Slot'}
               </button>
             </form>
 
             <div className="divide-y divide-slate-100 border border-slate-200 rounded-xl overflow-hidden">
               {queue.map((item) => (
-                <div key={item.id} className="px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-sm hover:bg-slate-50">
+                <div
+                  key={item.id}
+                  className="px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-sm hover:bg-slate-50"
+                >
                   <div className="flex items-center gap-3">
                     <span className="h-8 w-8 rounded-lg bg-slate-900 text-white font-bold text-xs flex items-center justify-center">
                       #{item.serialNumber}
@@ -318,20 +401,33 @@ export default function DashboardPage({ user, onLogout }) {
                     <div>
                       <div className="font-medium text-slate-900">{item.patient?.user?.name}</div>
                       <div className="text-xs text-slate-500">
-                        {new Date(item.slotTime).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                        {new Date(item.slotTime).toLocaleTimeString([], {
+                          hour: '2-digit',
+                          minute: '2-digit',
+                        })}
                       </div>
                     </div>
                   </div>
                   <div className="flex items-center gap-2">
-                    <span className={`px-2.5 py-1 rounded-full text-xs font-medium ${STATUS_BADGE[item.status] || 'bg-slate-100 text-slate-700'}`}>
+                    <span
+                      className={`px-2.5 py-1 rounded-full text-xs font-medium ${
+                        STATUS_BADGE[item.status] || 'bg-slate-100 text-slate-700'
+                      }`}
+                    >
                       {item.status}
                     </span>
-                    {['RECEPTIONIST', 'DOCTOR', 'ADMIN'].includes(user.role) && (
+                    {['RECEPTIONIST', 'DOCTOR', 'ADMIN'].includes(currentUser.role) && (
                       <>
-                        <button onClick={() => updateQueueStatus(item.id, 'IN_CONSULTATION')} className="text-xs px-2.5 py-1 rounded-lg bg-amber-50 hover:bg-amber-100 text-amber-800 font-medium">
+                        <button
+                          onClick={() => updateQueueStatus(item.id, 'IN_CONSULTATION')}
+                          className="text-xs px-2.5 py-1 rounded-lg bg-amber-50 hover:bg-amber-100 text-amber-800 font-medium"
+                        >
                           Call
                         </button>
-                        <button onClick={() => updateQueueStatus(item.id, 'COMPLETED')} className="text-xs px-2.5 py-1 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-medium">
+                        <button
+                          onClick={() => updateQueueStatus(item.id, 'COMPLETED')}
+                          className="text-xs px-2.5 py-1 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-medium"
+                        >
                           Done
                         </button>
                       </>
@@ -340,7 +436,9 @@ export default function DashboardPage({ user, onLogout }) {
                 </div>
               ))}
               {queue.length === 0 && (
-                <p className="p-6 text-center text-sm text-slate-400">No appointments in queue for this selection.</p>
+                <p className="p-6 text-center text-sm text-slate-400">
+                  No appointments in queue for this selection.
+                </p>
               )}
             </div>
           </div>
@@ -352,7 +450,7 @@ export default function DashboardPage({ user, onLogout }) {
                 <h2 className="font-semibold text-slate-900 text-base">Diagnostic Orders & Reports</h2>
               </div>
 
-              {['RECEPTIONIST', 'ADMIN', 'LAB_TECH'].includes(user.role) && (
+              {['RECEPTIONIST', 'ADMIN', 'LAB_TECH'].includes(currentUser.role) && (
                 <form onSubmit={createOrder} className="flex flex-wrap gap-2">
                   <input
                     className="flex-1 min-w-[140px] rounded-xl border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-teal-500"
@@ -382,19 +480,30 @@ export default function DashboardPage({ user, onLogout }) {
                       </div>
                     </div>
                     <div className="flex items-center gap-1.5">
-                      <span className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${STATUS_BADGE[o.status] || 'bg-slate-100 text-slate-700'}`}>
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${
+                          STATUS_BADGE[o.status] || 'bg-slate-100 text-slate-700'
+                        }`}
+                      >
                         {o.status}
                       </span>
-                      {['LAB_TECH', 'ADMIN'].includes(user.role) && o.status === 'ORDERED' && (
-                        <button onClick={() => updateOrderStatus(o.id, 'PENDING_APPROVAL')} className="text-xs px-2 py-1 rounded-lg bg-sky-50 hover:bg-sky-100 text-sky-700 font-medium">
+                      {['LAB_TECH', 'ADMIN'].includes(currentUser.role) && o.status === 'ORDERED' && (
+                        <button
+                          onClick={() => updateOrderStatus(o.id, 'PENDING_APPROVAL')}
+                          className="text-xs px-2 py-1 rounded-lg bg-sky-50 hover:bg-sky-100 text-sky-700 font-medium"
+                        >
                           Ready
                         </button>
                       )}
-                      {['DOCTOR', 'ADMIN'].includes(user.role) && o.status === 'PENDING_APPROVAL' && (
-                        <button onClick={() => updateOrderStatus(o.id, 'APPROVED')} className="text-xs px-2 py-1 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-700 font-medium">
-                          Approve
-                        </button>
-                      )}
+                      {['DOCTOR', 'ADMIN'].includes(currentUser.role) &&
+                        o.status === 'PENDING_APPROVAL' && (
+                          <button
+                            onClick={() => updateOrderStatus(o.id, 'APPROVED')}
+                            className="text-xs px-2 py-1 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-700 font-medium"
+                          >
+                            Approve
+                          </button>
+                        )}
                     </div>
                   </div>
                 ))}
@@ -411,18 +520,23 @@ export default function DashboardPage({ user, onLogout }) {
               </div>
               <div className="space-y-2 max-h-56 overflow-auto">
                 {notifications.map((n) => (
-                  <div key={n.id} className="p-3 rounded-xl bg-slate-50 border border-slate-200 text-sm">
+                  <div
+                    key={n.id}
+                    className="p-3 rounded-xl bg-slate-50 border border-slate-200 text-sm"
+                  >
                     <div className="font-medium text-slate-900">{n.title}</div>
                     <div className="text-xs text-slate-600 mt-0.5">{n.message}</div>
                   </div>
                 ))}
-                {notifications.length === 0 && <p className="text-sm text-slate-400">No notifications yet.</p>}
+                {notifications.length === 0 && (
+                  <p className="text-sm text-slate-400">No notifications yet.</p>
+                )}
               </div>
             </div>
           </div>
         </section>
 
-        {user.role === 'ADMIN' && (
+        {currentUser.role === 'ADMIN' && (
           <section className="bg-white rounded-2xl border border-slate-200 p-5 shadow-xs space-y-3">
             <div className="flex items-center gap-2">
               <ShieldCheck className="w-5 h-5 text-teal-600" />
@@ -430,17 +544,25 @@ export default function DashboardPage({ user, onLogout }) {
             </div>
             <div className="max-h-64 overflow-auto divide-y divide-slate-100 border border-slate-200 rounded-xl text-xs">
               {auditLogs.map((log) => (
-                <div key={log.id} className="px-4 py-2.5 flex items-center justify-between gap-4">
+                <div
+                  key={log.id}
+                  className="px-4 py-2.5 flex items-center justify-between gap-4"
+                >
                   <div className="flex items-center gap-2">
                     <ClipboardList className="w-3.5 h-3.5 text-slate-400" />
                     <span>
-                      <strong className="text-slate-900">{log.action}</strong> on {log.entity} by {log.user?.name || 'System'}
+                      <strong className="text-slate-900">{log.action}</strong> on {log.entity} by{' '}
+                      {log.user?.name || 'System'}
                     </span>
                   </div>
-                  <span className="text-slate-400 shrink-0">{new Date(log.createdAt).toLocaleString()}</span>
+                  <span className="text-slate-400 shrink-0">
+                    {new Date(log.createdAt).toLocaleString()}
+                  </span>
                 </div>
               ))}
-              {auditLogs.length === 0 && <p className="p-5 text-center text-slate-400">No audit entries recorded yet.</p>}
+              {auditLogs.length === 0 && (
+                <p className="p-5 text-center text-slate-400">No audit entries recorded yet.</p>
+              )}
             </div>
           </section>
         )}
