@@ -1,0 +1,182 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum Role {
+  ADMIN
+  RECEPTIONIST
+  DOCTOR
+  LAB_TECH
+  PATIENT
+}
+
+enum AppointmentStatus {
+  BOOKED
+  WAITING
+  IN_CONSULTATION
+  COMPLETED
+  CANCELLED
+  NO_SHOW
+}
+
+enum ReportStatus {
+  ORDERED
+  SAMPLE_COLLECTED
+  IN_LAB
+  PENDING_APPROVAL
+  APPROVED
+  DELIVERED
+}
+
+enum PaymentStatus {
+  UNPAID
+  PARTIAL
+  PAID
+  REFUNDED
+}
+
+model Branch {
+  id           String            @id @default(cuid())
+  name         String
+  address      String
+  phone        String
+  users        User[]
+  schedules    DoctorSchedule[]
+  appointments Appointment[]
+  orders       DiagnosticOrder[]
+  invoices     Invoice[]
+  createdAt    DateTime          @default(now())
+}
+
+model User {
+  id             String            @id @default(cuid())
+  name           String
+  email          String            @unique
+  phone          String?           @unique
+  password       String
+  role           Role              @default(PATIENT)
+  branchId       String?
+  branch         Branch?           @relation(fields: [branchId], references: [id])
+  doctorProfile  Doctor?
+  patientProfile Patient?
+  auditLogs      AuditLog[]
+  notifications  Notification[]
+  approvedLabs   DiagnosticOrder[] @relation("ApprovedBy")
+  createdAt      DateTime          @default(now())
+}
+
+model Patient {
+  id           String            @id @default(cuid())
+  userId       String            @unique
+  user         User              @relation(fields: [userId], references: [id])
+  patientCode  String            @unique // Centralized ID across branches
+  dateOfBirth  DateTime?
+  gender       String?
+  bloodGroup   String?
+  appointments Appointment[]
+  orders       DiagnosticOrder[]
+  invoices     Invoice[]
+  createdAt    DateTime          @default(now())
+}
+
+model Doctor {
+  id              String           @id @default(cuid())
+  userId          String           @unique
+  user            User             @relation(fields: [userId], references: [id])
+  specialization  String
+  consultationFee Float
+  schedules       DoctorSchedule[]
+  appointments    Appointment[]
+}
+
+model DoctorSchedule {
+  id        String   @id @default(cuid())
+  doctorId  String
+  doctor    Doctor   @relation(fields: [doctorId], references: [id])
+  branchId  String
+  branch    Branch   @relation(fields: [branchId], references: [id])
+  dayOfWeek Int      // 0 = Sunday ... 6 = Saturday
+  startTime String   // e.g. "09:00"
+  endTime   String   // e.g. "13:00"
+  slotMins  Int      @default(15)
+  isActive  Boolean  @default(true)
+}
+
+model Appointment {
+  id           String            @id @default(cuid())
+  patientId    String
+  patient      Patient           @relation(fields: [patientId], references: [id])
+  doctorId     String
+  doctor       Doctor            @relation(fields: [doctorId], references: [id])
+  branchId     String
+  branch       Branch            @relation(fields: [branchId], references: [id])
+  slotTime     DateTime
+  serialNumber Int
+  status       AppointmentStatus @default(BOOKED)
+  notes        String?
+  version      Int               @default(1) // Optimistic concurrency control
+  createdAt    DateTime          @default(now())
+  updatedAt    DateTime          @updatedAt
+
+  // Prevents double-booking at the database level
+  @@unique([doctorId, branchId, slotTime])
+}
+
+model DiagnosticOrder {
+  id          String       @id @default(cuid())
+  patientId   String
+  patient     Patient      @relation(fields: [patientId], references: [id])
+  branchId    String
+  branch      Branch       @relation(fields: [branchId], references: [id])
+  testName    String
+  price       Float
+  status      ReportStatus @default(ORDERED)
+  resultText  String?
+  reportUrl   String?
+  approvedById String?
+  approvedBy  User?        @relation("ApprovedBy", fields: [approvedById], references: [id])
+  approvedAt  DateTime?
+  createdAt   DateTime     @default(now())
+  updatedAt   DateTime     @updatedAt
+}
+
+model Invoice {
+  id         String        @id @default(cuid())
+  patientId  String
+  patient    Patient       @relation(fields: [patientId], references: [id])
+  branchId   String
+  branch     Branch        @relation(fields: [branchId], references: [id])
+  totalAmount Float
+  discount   Float         @default(0)
+  paidAmount Float         @default(0)
+  status     PaymentStatus @default(UNPAID)
+  createdAt  DateTime      @default(now())
+  updatedAt  DateTime      @updatedAt
+}
+
+model Notification {
+  id        String   @id @default(cuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id])
+  title     String
+  message   String
+  channel   String   @default("IN_APP") // IN_APP, SMS_SIMULATED, EMAIL_SIMULATED
+  isRead    Boolean  @default(false)
+  createdAt DateTime @default(now())
+}
+
+model AuditLog {
+  id         String   @id @default(cuid())
+  userId     String?
+  user       User?    @relation(fields: [userId], references: [id])
+  action     String   // e.g. "APPOINTMENT_BOOKED", "REPORT_APPROVED"
+  entity     String   // e.g. "Appointment", "DiagnosticOrder"
+  entityId   String
+  details    String?
+  createdAt  DateTime @default(now())
+}
